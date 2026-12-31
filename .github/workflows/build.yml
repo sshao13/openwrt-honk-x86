@@ -54,17 +54,9 @@ jobs:
     timeout-minutes: 350
     env:
       TZ: Asia/Shanghai
-      ROOT_PASSWORD_HASH: ${{ secrets.ROOT_PASSWORD_HASH }}
     steps:
       - name: Checkout build repo
         uses: actions/checkout@v4
-
-      - name: Require root password secret
-        run: |
-          if [ -z "$ROOT_PASSWORD_HASH" ]; then
-            echo "::error::Actions secret ROOT_PASSWORD_HASH is not set; refusing to build an image with an empty root password."
-            exit 1
-          fi
 
       - name: Free disk space
         run: |
@@ -129,13 +121,13 @@ jobs:
           zstd -dc /tmp/bpf-linker.tar.zst | tar -xf - -C "$HOME/.cargo/bin"
           "$HOME/.cargo/bin/bpf-linker" --version
 
-      - name: Apply config, overlay and root password
+      - name: Apply config, overlay and empty root password
         run: |
           cp config/x86_64.config openwrt/.config
           cp -r files openwrt/files
           mkdir -p openwrt/files/etc
           {
-            echo "root:${ROOT_PASSWORD_HASH}:0:0:99999:7:::"
+            echo 'root::0:0:99999:7:::'
             echo 'daemon:*:0:0:99999:7:::'
             echo 'ftp:*:0:0:99999:7:::'
             echo 'network:*:0:0:99999:7:::'
