@@ -1,0 +1,73 @@
+#!/bin/sh
+# First-boot defaults. Runs once, then the marker (kept across sysupgrade via
+# /etc/sysupgrade.conf) stops it from overwriting later user changes on
+# lossless upgrades.
+
+[ -f /etc/.sun-defaults-done ] && exit 0
+
+# LAN address: only move the factory default, never a user-set address.
+if [ "$(uci -q get network.lan.ipaddr)" = "192.168.1.1" ]; then
+	uci set network.lan.ipaddr='192.168.8.1'
+	uci commit network
+fi
+
+# Packet steering across CPUs.
+uci set network.globals.packet_steering='1'
+uci commit network
+
+# Full-cone NAT is handled by FlowCone (eBPF TCX, UDP; IPv4 on, IPv6 opt-in).
+# fw4's nft-fullcone stays OFF so the two never double-NAT the same UDP flow.
+# Flow offloading stays OFF too: the nft flowtable bypasses honk's TC/eBPF
+# hooks and traffic would escape its routing.
+uci set firewall.@defaults[0].fullcone='0'
+uci set firewall.@defaults[0].fullcone6='0'
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+uci commit firewall
+
+# FlowCone service: enable at boot and start now (uci-defaults run inside
+# S10boot, after rcS has already globbed /etc/rc.d, so the new S99 symlink
+# would otherwise only fire on the next boot). IPv6 full-cone (NAT66) stays
+# off so the WAN IPv6 stack is untouched; flip flowcone.config.enable_v6 to 1
+# in LuCI/uci if NAT66 full-cone is ever wanted.
+if [ -x /etc/init.d/flowcone ]; then
+	uci -q set flowcone.config.enable_v4='1'
+	uci -q set flowcone.config.enable_v6='0'
+	uci -q commit flowcone
+	/etc/init.d/flowcone enable
+	/etc/init.d/flowcone start >/dev/null 2>&1
+fi
+
+# TUN device for honk's TUN datapath (kmod-tun autoloads at boot; make sure
+# the module is in even if autoload is off and /dev/net/tun is missing).
+[ -c /dev/net/tun ] || modprobe tun 2>/dev/null || true
+
+# Maofan theme + Simplified Chinese.
+uci set luci.main.mediaurlbase='/luci-static/maofan'
+uci set luci.main.lang='zh_cn'
+uci commit luci
+
+# irqbalance on, SQM present but off (enable per WAN bandwidth if wanted).
+uci -q set irqbalance.irqbalance.enabled='1'
+uci -q commit irqbalance
+uci -q set sqm.@queue[0].enabled='0'
+uci -q commit sqm
+
+# UPnP/NAT-PMP for game/P2P port mapping, secure mode (LAN clients may only
+# map their own address).
+uci -q set upnpd.config.enabled='1'
+uci -q set upnpd.config.secure_mode='1'
+uci -q commit upnpd
+
+# dnsmasq is the LAN resolver; honk owns split DNS upstream.
+uci set dhcp.@dnsmasq[0].cachesize='5000'
+uci set dhcp.@dnsmasq[0].min_cache_ttl='60'
+uci commit dhcp
+
+# Timezone.
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci set system.@system[0].timezone='CST-8'
+uci commit system
+
+touch /etc/.sun-defaults-done
+exit 0
