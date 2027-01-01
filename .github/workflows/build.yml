@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Scheduled runs only build when ImmortalWrt itself moved since the
-  # last release; the build then pulls honk/maofan at their latest.
-  # Manual runs always build.
+  # Scheduled runs only build when something upstream moved since the last
+  # release: ImmortalWrt itself, the latest honk release tag, or the latest
+  # FlowCone release tag. A manual run always builds.
   check-upstream:
     runs-on: ubuntu-24.04
     outputs:
@@ -33,17 +33,28 @@ jobs:
             exit 0
           fi
           IMMORTAL=$(git ls-remote https://github.com/immortalwrt/immortalwrt.git refs/heads/openwrt-25.12 | cut -c1-7)
-          echo "upstream immortal=$IMMORTAL"
+          HONK=$(git ls-remote --tags --refs https://github.com/daeuniverse/honk.git \
+            | grep -o 'refs/tags/v[0-9][^ ]*$' | sed 's|refs/tags/||' \
+            | grep -v debug | sort -V | tail -1)
+          FLOWCONE=$(git ls-remote --tags --refs https://github.com/QiuSimons/FlowCone.git \
+            | grep -o 'refs/tags/flowcone_[0-9][^ ]*$' | sed 's|refs/tags/||' \
+            | sort -V | tail -1)
+          echo "upstream: immortal=$IMMORTAL honk=$HONK flowcone=$FLOWCONE"
           BODY=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin).get("body",""))' || true)
           LAST_IMMORTAL=$(echo "$BODY" | grep -oP 'ImmortalWrt openwrt-25\.12 @ \K[0-9a-f]+' || true)
-          echo "last release immortal=$LAST_IMMORTAL"
-          if [ -n "$LAST_IMMORTAL" ] && [ "$IMMORTAL" = "$LAST_IMMORTAL" ]; then
-            echo "ImmortalWrt unchanged since the last release; skipping build."
+          LAST_HONK=$(echo "$BODY" | grep -oP '^honk \K[^ ]+' || true)
+          LAST_FLOWCONE=$(echo "$BODY" | grep -oP '^FlowCone \K[^ ]+' || true)
+          echo "last release: immortal=$LAST_IMMORTAL honk=$LAST_HONK flowcone=$LAST_FLOWCONE"
+          if [ -n "$LAST_IMMORTAL" ] && [ -n "$LAST_HONK" ] && [ -n "$LAST_FLOWCONE" ] \
+             && [ "$IMMORTAL" = "$LAST_IMMORTAL" ] \
+             && [ "$HONK" = "$LAST_HONK" ] \
+             && [ "$FLOWCONE" = "$LAST_FLOWCONE" ]; then
+            echo "ImmortalWrt, honk and FlowCone unchanged since the last release; skipping build."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "ImmortalWrt changed (or no previous release); building with latest honk/maofan."
+            echo "Upstream changed (or no comparable previous release); building with the latest honk/FlowCone/maofan."
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -90,6 +101,25 @@ jobs:
           git clone --depth 1 https://github.com/huladabang/luci-theme-maofan.git /tmp/maofan
           cp -r /tmp/maofan/packages/* package/
           echo "MAOFAN_COMMIT=$(git -C /tmp/maofan rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      # FlowCone: UDP full-cone NAT via eBPF TCX (dual-stack capable), pinned to
+      # the latest upstream release tag. FLOWCONE_SRC_DIR makes its package
+      # build the daemon from this pinned checkout instead of re-downloading
+      # master. luci-app-flowcone depends on flowcone + nat6.
+      - name: Add FlowCone packages
+        run: |
+          FC_TAG=$(git ls-remote --tags --refs https://github.com/QiuSimons/FlowCone.git \
+            | grep -o 'refs/tags/flowcone_[0-9][^ ]*$' | sed 's|refs/tags/||' \
+            | sort -V | tail -1)
+          test -n "$FC_TAG"
+          echo "flowcone tag: $FC_TAG"
+          echo "FC_TAG=$FC_TAG" >> "$GITHUB_ENV"
+          git clone --depth 1 -b "$FC_TAG" https://github.com/QiuSimons/FlowCone.git FlowCone
+          echo "FLOWCONE_SRC_DIR=$GITHUB_WORKSPACE/FlowCone" >> "$GITHUB_ENV"
+          for p in flowcone nat6 luci-app-flowcone; do
+            cp -r "FlowCone/openwrt/$p" "openwrt/package/$p"
+          done
+          ls -d openwrt/package/flowcone openwrt/package/nat6 openwrt/package/luci-app-flowcone
 
       - name: Resolve latest honk release and check out its sources
         run: |
@@ -147,8 +177,8 @@ jobs:
           # them, but include/version.mk reads them from .config at build
           # time. The version number itself stays 25.12-SNAPSHOT.
           {
-            echo 'CONFIG_VERSION_HOME_URL="https://github.com/qilinrise/openwrt-honk-x86"'
-            echo 'CONFIG_VERSION_BUG_URL="https://github.com/qilinrise/openwrt-honk-x86/issues"'
+            echo 'CONFIG_VERSION_HOME_URL="https://github.com/${{ github.repository }}"'
+            echo 'CONFIG_VERSION_BUG_URL="https://github.com/${{ github.repository }}/issues"'
           } >> .config
 
       - name: Verify config survived defconfig
@@ -175,6 +205,8 @@ jobs:
           path: |
             openwrt/dl
             ~/.ccache
+            ~/.cargo/registry
+            ~/.cargo/git
           key: openwrt-25.12-x86_64-${{ github.run_id }}
           restore-keys: |
             openwrt-25.12-x86_64-
@@ -199,6 +231,8 @@ jobs:
           path: |
             openwrt/dl
             ~/.ccache
+            ~/.cargo/registry
+            ~/.cargo/git
           key: openwrt-25.12-x86_64-${{ github.run_id }}
 
       - name: Collect artifacts
@@ -214,11 +248,12 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ env.BUILD_DATE }}-${{ env.IMMORTAL_COMMIT }}
-          name: OpenWrt x86_64 ${{ env.BUILD_DATE }} (ImmortalWrt 25.12-SNAPSHOT, honk ${{ env.HONK_TAG }})
+          tag_name: build-${{ env.BUILD_DATE }}-${{ env.IMMORTAL_COMMIT }}-${{ env.HONK_TAG }}-${{ env.FC_TAG }}
+          name: OpenWrt x86_64 ${{ env.BUILD_DATE }} (ImmortalWrt 25.12-SNAPSHOT, honk ${{ env.HONK_TAG }}, FlowCone ${{ env.FC_TAG }})
           body: |
             ImmortalWrt openwrt-25.12 @ ${{ env.IMMORTAL_COMMIT }}
             honk ${{ env.HONK_TAG }} (daeuniverse feed, doona embedded)
+            FlowCone ${{ env.FC_TAG }} (UDP full-cone, eBPF TCX)
             luci-theme-maofan @ ${{ env.MAOFAN_COMMIT }}
 
             Fresh install: write the combined image to disk (UEFI: *-efi.img.gz).
